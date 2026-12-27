@@ -92,22 +92,58 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal --target x86_64-pc-windows-msvc
           rustup default 1.100.0-x86_64-pc-windows-msvc
 
-          # Append extra tool directories AFTER MSVC and Swift so Git's link.exe never shadows MSVC's link.exe.
-          $extra = @(
-            "C:\Program Files\NASM",
-            "C:\Program Files (x86)\Inno Setup 6",
-            "C:\Program Files\Git\usr\bin"
-          ) | Where-Object { Test-Path $_ }
-          $newPath = ($env:PATH.TrimEnd(';') + ";" + ($extra -join ";"))
+          # Deduplicate PATH and ensure:
+          # 1) C:\Program Files\Git\cmd comes first so calls_windows.py's git_tools() always resolves Git for Windows (not a Chocolatey/MinGit shim).
+          # 2) C:\Program Files\Git\usr\bin comes AFTER MSVC/Swift/Python/Rust (so Git's link.exe never shadows MSVC's link.exe),
+          #    but BEFORE Git\bin, Strawberry Perl, and System32.
+          $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $parts = [System.Collections.Generic.List[string]]::new()
+          foreach ($entry in ($env:PATH -split ';')) {
+            $trimmed = $entry.Trim().TrimEnd('\')
+            if (-not $trimmed) { continue }
+            if ($trimmed -match '(?i)^C:\\Program Files\\Git\\(cmd|usr\\bin)$') { continue }
+            if ($seen.Add($trimmed)) {
+              $parts.Add($trimmed)
+            }
+          }
+
+          $gitCmd = "C:\Program Files\Git\cmd"
+          if (Test-Path $gitCmd) {
+            $parts.Insert(0, $gitCmd)
+          }
+
+          $gitUsrBin = "C:\Program Files\Git\usr\bin"
+          if (Test-Path $gitUsrBin) {
+            $insertIdx = -1
+            for ($i = 0; $i -lt $parts.Count; $i++) {
+              if ($parts[$i] -match '(?i)(\\Git\\(bin|mingw64\\bin)|\\Strawberry\\perl\\bin|\\Windows\\System32)$') {
+                $insertIdx = $i
+                break
+              }
+            }
+            if ($insertIdx -ge 0) {
+              $parts.Insert($insertIdx, $gitUsrBin)
+            } else {
+              $parts.Add($gitUsrBin)
+            }
+          }
+
+          foreach ($dir in @("C:\Program Files\NASM", "C:\Program Files (x86)\Inno Setup 6")) {
+            if ((Test-Path $dir) -and $seen.Add($dir)) {
+              $parts.Add($dir)
+            }
+          }
+
+          $newPath = $parts -join ";"
           "PATH=$newPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Verify required tools on PATH
         shell: pwsh
         run: |
           $required = @(
-            "swift", "cargo", "cl", "nmake", "cmake",
+            "git", "swift", "cargo", "cl", "link", "nmake", "cmake",
             "clang", "clang-cl", "lld-link", "llvm-ar", "llvm-lib", "llvm-nm", "llvm-ranlib", "llvm-readobj", "llvm-strip", "plutil",
-            "make", "meson", "nasm", "ninja", "sh", "perl"
+            "make", "meson", "nasm", "ninja", "sh", "bash", "perl", "awk", "sed", "tr", "diff", "patch", "cygpath"
           )
           if ("${{ inputs.make_setup }}" -eq "true") {
             $required += "ISCC"
@@ -123,6 +159,14 @@ jobs:
           }
           if ($missing.Count -gt 0) {
             throw "Missing required tools on PATH: $($missing -join ', ')"
+          }
+          $linkPath = (Get-Command link).Source
+          if ($linkPath -match '(?i)\\Git\\') {
+            throw "Git link.exe is shadowing MSVC link.exe: $linkPath"
+          }
+          $gitPath = (Get-Command git).Source
+          if ($gitPath -notmatch '(?i)\\Program Files\\Git\\cmd\\git\.exe$') {
+            throw "git.exe is not from Program Files\Git\cmd: $gitPath"
           }
 
       - name: Checkout required submodules (HTTPS, no SSH key)
@@ -158,7 +202,72 @@ jobs:
           git -C submodules/telegram-ios submodule update --init --depth 1 -- \
             third-party/mtproto-engine third-party/td/td
 
+      - name: Preflight check calls_windows.py
+        shell: pwsh
+        working-directory: src
+        run: |
+          @'
+          import os, shutil, sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("core-xprojects/calls").resolve()))
+          import calls_windows as cw
+
+          print("os.environ PATH len:", len(os.environ.get("PATH", "")))
+          print("which(git) before vcvars:", shutil.which("git"))
+          studio = cw.visual_studio("x64")
+          print("studio PATH len:", len(studio.get("PATH", "")))
+          git_path = shutil.which("git", path=studio["PATH"])
+          print("which(git) in studio PATH:", git_path)
+          if git_path:
+              resolved = Path(git_path).resolve()
+              print("resolved git:", resolved)
+              for p in resolved.parents:
+                  cand = p / "usr/bin"
+                  if cand.is_dir():
+                      print("candidate usr/bin:", cand, "perl:", (cand / "perl.exe").is_file(), "sh:", (cand / "sh.exe").is_file())
+          unix = cw.git_tools(studio["PATH"])
+          print("git_tools() ->", unix)
+          if unix is None:
+              sys.exit("PREFLIGHT FAILED: git_tools(studio['PATH']) returned None")
+
+          out = Path("core-xprojects/calls/build").resolve() / "x64"
+          env = cw.clean_environment(out, studio)
+          env["PATH"] = cw.swift_first(env["PATH"])
+          cw.check(env["PATH"], "x64")
+          print("zlib ->", cw.zlib(env["PATH"], "x64"))
+          print("PREFLIGHT OK")
+          '@ | python -B -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-win-${{ hashFiles('src/**/Cargo.lock', 'src/**/Cargo.toml') }}
+          restore-keys: |
+            cargo-deps-win-
+
+      - name: Restore build cache
+        id: build-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            src/target
+            src/packages/**/target
+            src/third-party/**/target
+            src/packages/TelegramHost/.build
+            src/core-xprojects/calls/build
+          key: build-win-${{ inputs.configuration }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            build-win-${{ inputs.configuration }}-
+
       - name: Build and package Telegram for Windows
+        id: build
         shell: pwsh
         working-directory: src
         env:
@@ -179,6 +288,30 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Get-ChildItem ../out | Format-Table Name, Length
+
+      - name: Save Cargo cache
+        if: ${{ always() && !cancelled() && steps.build.outcome != 'skipped' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-win-${{ hashFiles('src/**/Cargo.lock', 'src/**/Cargo.toml') }}
+
+      - name: Save build cache
+        if: ${{ always() && !cancelled() && steps.build.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            src/target
+            src/packages/**/target
+            src/third-party/**/target
+            src/packages/TelegramHost/.build
+            src/core-xprojects/calls/build
+          key: build-win-${{ inputs.configuration }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
