@@ -14,6 +14,10 @@ on:
         description: "Also build Inno Setup installer (-setup.exe)"
         type: boolean
         default: true
+      dump_cached_logs_only:
+        description: "Only restore build cache and print saved calls/*.log (~1 min)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,6 +33,7 @@ jobs:
 
     steps:
       - name: Free disk space on runner
+        if: ${{ !inputs.dump_cached_logs_only }}
         shell: pwsh
         run: |
           $paths = @(
@@ -47,11 +52,13 @@ jobs:
           Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 1)}}
 
       - name: Checkout telegram-macos
+        if: ${{ !inputs.dump_cached_logs_only }}
         uses: actions/checkout@v4
         with:
           path: src
 
       - name: Ensure Visual Studio Installer is on PATH
+        if: ${{ !inputs.dump_cached_logs_only }}
         shell: pwsh
         run: |
           $vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
@@ -60,22 +67,26 @@ jobs:
           }
 
       - name: Setup MSVC developer environment
+        if: ${{ !inputs.dump_cached_logs_only }}
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
       - name: Setup Swift 6.4.4
+        if: ${{ !inputs.dump_cached_logs_only }}
         uses: compnerd/gha-setup-swift@main
         with:
           swift-version: swift-6.4.4-release
           swift-build: 6.4.4-RELEASE
 
       - name: Setup Python
+        if: ${{ !inputs.dump_cached_logs_only }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install and configure Windows build tools
+        if: ${{ !inputs.dump_cached_logs_only }}
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
@@ -92,41 +103,26 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal --target x86_64-pc-windows-msvc
           rustup default 1.100.0-x86_64-pc-windows-msvc
 
-          # Insert Git\usr\bin AFTER MSVC/Swift/Python/Rust (so Git's link.exe never shadows MSVC's link.exe),
-          # but BEFORE Git\bin, Strawberry Perl, and System32 so Unix tools resolve from Git\usr\bin.
-          $parts = @($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch '(?i)^C:\\Program Files\\Git\\usr\\bin\\?$') })
-          $insertIdx = -1
-          for ($i = 0; $i -lt $parts.Count; $i++) {
-            if ($parts[$i] -match '(?i)(\\Git\\(bin|mingw64\\bin)|\\Strawberry\\perl\\bin|\\Windows\\System32)\\?$') {
-              $insertIdx = $i
-              break
+          # Prepend safe tool dirs via GITHUB_PATH (none of these contain link.exe/cl.exe/clang.exe).
+          # Git\usr\bin stays at the end of PATH so Git's link.exe never shadows MSVC's link.exe.
+          foreach ($dir in @(
+            "C:\Program Files\Git\cmd",
+            "C:\Program Files\NASM",
+            "C:\Program Files (x86)\Inno Setup 6"
+          )) {
+            if (Test-Path $dir) {
+              $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
             }
           }
-          $gitUsrBin = "C:\Program Files\Git\usr\bin"
-          if (Test-Path $gitUsrBin) {
-            if ($insertIdx -ge 0) {
-              $before = if ($insertIdx -gt 0) { @($parts[0..($insertIdx - 1)]) } else { @() }
-              $after = @($parts[$insertIdx..($parts.Count - 1)])
-              $parts = $before + @($gitUsrBin) + $after
-            } else {
-              $parts += $gitUsrBin
-            }
-          }
-          foreach ($dir in @("C:\Program Files\NASM", "C:\Program Files (x86)\Inno Setup 6")) {
-            if ((Test-Path $dir) -and ($parts -notcontains $dir)) {
-              $parts += $dir
-            }
-          }
-          $newPath = $parts -join ";"
-          "PATH=$newPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Verify required tools on PATH
+        if: ${{ !inputs.dump_cached_logs_only }}
         shell: pwsh
         run: |
           $required = @(
-            "swift", "cargo", "cl", "link", "nmake", "cmake",
+            "git", "swift", "cargo", "cl", "link", "nmake", "cmake",
             "clang", "clang-cl", "lld-link", "llvm-ar", "llvm-lib", "llvm-nm", "llvm-ranlib", "llvm-readobj", "llvm-strip", "plutil",
-            "make", "meson", "nasm", "ninja", "sh", "bash", "perl", "awk", "sed", "tr", "diff", "patch", "cygpath"
+            "make", "meson", "nasm", "ninja", "sh", "bash", "perl", "awk", "sed", "tr", "diff.exe", "patch", "cygpath"
           )
           if ("${{ inputs.make_setup }}" -eq "true") {
             $required += "ISCC"
@@ -147,16 +143,13 @@ jobs:
           if ($linkPath -match '(?i)\\Git\\') {
             throw "Git link.exe is shadowing MSVC link.exe: $linkPath"
           }
-          $shPath = (Get-Command sh).Source
-          if ($shPath -notmatch '(?i)\\Git\\usr\\bin\\sh\.exe$') {
-            throw "sh.exe is not from Git\usr\bin: $shPath"
-          }
-          $perlPath = (Get-Command perl).Source
-          if ($perlPath -notmatch '(?i)\\Git\\usr\\bin\\perl\.exe$') {
-            throw "perl.exe is not from Git\usr\bin: $perlPath"
+          $gitPath = (Get-Command git).Source
+          if ($gitPath -notmatch '(?i)\\Program Files\\Git\\(cmd|bin)\\git\.exe$') {
+            throw "git.exe is not from Program Files\Git: $gitPath"
           }
 
       - name: Checkout required submodules (HTTPS, no SSH key)
+        if: ${{ !inputs.dump_cached_logs_only }}
         shell: bash
         working-directory: src
         run: |
@@ -189,7 +182,35 @@ jobs:
           git -C submodules/telegram-ios submodule update --init --depth 1 -- \
             third-party/mtproto-engine third-party/td/td
 
+      - name: Preflight check calls_windows.py
+        if: ${{ !inputs.dump_cached_logs_only }}
+        shell: pwsh
+        working-directory: src
+        run: |
+          @'
+          import os, shutil, sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("core-xprojects/calls").resolve()))
+          import calls_windows as cw
+
+          studio = cw.visual_studio("x64")
+          unix = cw.git_tools(studio["PATH"])
+          print("git_tools() ->", unix)
+          if unix is None:
+              sys.exit("PREFLIGHT FAILED: git_tools(studio['PATH']) returned None")
+
+          out = Path("core-xprojects/calls/build").resolve() / "x64"
+          env = cw.clean_environment(out, studio)
+          env["PATH"] = cw.swift_first(env["PATH"])
+          cw.check(env["PATH"], "x64")
+          print("zlib ->", cw.zlib(env["PATH"], "x64"))
+          print("PREFLIGHT OK")
+          '@ | python -B -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Restore Cargo cache
+        if: ${{ !inputs.dump_cached_logs_only }}
         id: cargo-cache
         uses: actions/cache/restore@v4
         with:
@@ -206,6 +227,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: |
+            src/target
             src/packages/**/target
             src/third-party/**/target
             src/packages/TelegramHost/.build
@@ -214,7 +236,27 @@ jobs:
           restore-keys: |
             build-win-${{ inputs.configuration }}-
 
+      - name: Print cached calls logs (dump_cached_logs_only)
+        if: ${{ inputs.dump_cached_logs_only }}
+        shell: pwsh
+        run: |
+          $logDir = "src/core-xprojects/calls/build/x64/build"
+          if (-not (Test-Path $logDir)) {
+            throw "Cached log directory not found: $logDir"
+          }
+          Get-ChildItem "$logDir/*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | ForEach-Object {
+            Write-Host "=== $($_.Name) (size: $($_.Length) bytes) ==="
+          }
+          $tde2e = Join-Path $logDir "tde2e.log"
+          if (Test-Path $tde2e) {
+            Write-Host "=== LAST 200 LINES OF tde2e.log ==="
+            Get-Content $tde2e -Tail 200
+          } else {
+            Write-Host "tde2e.log not found in cache"
+          }
+
       - name: Build and package Telegram for Windows
+        if: ${{ !inputs.dump_cached_logs_only }}
         id: build
         shell: pwsh
         working-directory: src
@@ -237,8 +279,31 @@ jobs:
 
           Get-ChildItem ../out | Format-Table Name, Length
 
+      - name: Print calls logs on build failure
+        if: ${{ failure() && steps.build.outcome == 'failure' }}
+        shell: pwsh
+        run: |
+          $logDir = "src/core-xprojects/calls/build/x64/build"
+          if (Test-Path $logDir) {
+            $latest = Get-ChildItem "$logDir/*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2
+            foreach ($f in $latest) {
+              Write-Host "=== LAST 200 LINES OF $($f.Name) ==="
+              Get-Content $f.FullName -Tail 200
+            }
+          }
+
+      - name: Upload calls logs
+        if: ${{ (failure() && steps.build.outcome == 'failure') || inputs.dump_cached_logs_only }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: calls-logs-${{ github.run_number }}
+          path: src/core-xprojects/calls/build/x64/build/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Save Cargo cache
-        if: ${{ always() && !cancelled() && steps.build.outcome != 'skipped' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        if: ${{ always() && !cancelled() && !inputs.dump_cached_logs_only && steps.build.outcome != 'skipped' && steps.cargo-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -249,11 +314,12 @@ jobs:
           key: cargo-deps-win-${{ hashFiles('src/**/Cargo.lock', 'src/**/Cargo.toml') }}
 
       - name: Save build cache
-        if: ${{ always() && !cancelled() && steps.build.outcome != 'skipped' }}
+        if: ${{ always() && !cancelled() && !inputs.dump_cached_logs_only && steps.build.outcome != 'skipped' }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: |
+            src/target
             src/packages/**/target
             src/third-party/**/target
             src/packages/TelegramHost/.build
@@ -261,6 +327,7 @@ jobs:
           key: build-win-${{ inputs.configuration }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload Windows build artifacts
+        if: ${{ success() && !inputs.dump_cached_logs_only }}
         uses: actions/upload-artifact@v4
         with:
           name: Telegram-windows-x86_64-${{ inputs.configuration }}
