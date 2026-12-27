@@ -122,6 +122,24 @@ jobs:
             }
           }
 
+          # VS 18 (MSVC 14.52) STL yvals_core.h enforces Clang >= 22 (STL1000), while Swift 6.4.4 ships Clang 21.1.6.
+          # Define _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH in Swift's clang yvals_core.h wrapper so both
+          # calls_windows.py (which sanitizes env vars) and swiftc C++ interop pass the STL version check.
+          $swiftc = (Get-Command swiftc).Source
+          $toolchainUsr = Split-Path (Split-Path $swiftc -Parent) -Parent
+          $shims = Get-ChildItem -Path (Join-Path $toolchainUsr "lib\clang") -Filter "yvals_core.h" -Recurse -ErrorAction SilentlyContinue
+          if (-not $shims) {
+            throw "Could not find Swift clang yvals_core.h shim under $toolchainUsr\lib\clang"
+          }
+          foreach ($shim in $shims) {
+            $content = Get-Content -Path $shim.FullName -Raw
+            if ($content -notmatch '_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH') {
+              $prefix = "#ifndef _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH`r`n#define _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH 1`r`n#endif`r`n"
+              Set-Content -Path $shim.FullName -Value ($prefix + $content) -NoNewline -Encoding ascii
+              Write-Host "Patched $($shim.FullName) with _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+            }
+          }
+
           # Prepend safe tool dirs via GITHUB_PATH (none of these contain link.exe/cl.exe/clang.exe).
           # Git\usr\bin stays at the end of PATH so Git's link.exe never shadows MSVC's link.exe.
           foreach ($dir in @(
@@ -211,7 +229,7 @@ jobs:
         working-directory: src
         run: |
           @'
-          import os, shutil, sys
+          import os, shutil, subprocess, sys, tempfile
           from pathlib import Path
 
           sys.path.insert(0, str(Path("core-xprojects/calls").resolve()))
@@ -231,6 +249,19 @@ jobs:
               sys.exit(f"PREFLIGHT FAILED: ccache is still on calls_windows PATH: {ccache}")
           cw.check(env["PATH"], "x64")
           print("zlib ->", cw.zlib(env["PATH"], "x64"))
+
+          with tempfile.TemporaryDirectory() as td:
+              src_cc = Path(td) / "stl_check.cc"
+              obj = Path(td) / "stl_check.obj"
+              src_cc.write_text('#include <optional>\n#include <string>\nstd::optional<std::string> f() { return "ok"; }\n', encoding="utf-8")
+              clang_cl = shutil.which("clang-cl", path=env["PATH"])
+              res = subprocess.run([clang_cl, "/nologo", "/c", "/std:c++20", "/TP", str(src_cc), f"/Fo{obj}"], env=env, capture_output=True, text=True)
+              if res.returncode != 0:
+                  print(res.stdout)
+                  print(res.stderr)
+                  sys.exit("PREFLIGHT FAILED: clang-cl cannot compile MSVC STL headers")
+              print("clang-cl STL check OK ->", clang_cl)
+
           print("PREFLIGHT OK")
           '@ | python -B -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
