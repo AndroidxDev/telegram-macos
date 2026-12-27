@@ -262,6 +262,32 @@ jobs:
           restore-keys: |
             build-win-${{ inputs.configuration }}-
 
+      - name: Clean incomplete cached calls build
+        if: ${{ !inputs.dump_cached_logs_only }}
+        shell: pwsh
+        working-directory: src
+        run: |
+          @'
+          import shutil, sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("core-xprojects/calls").resolve()))
+          import stamp
+
+          calls_x64 = Path("core-xprojects/calls/build/x64")
+          if calls_x64.exists():
+              unfinished = calls_x64 / stamp.UNFINISHED
+              sums = calls_x64 / "SHA256SUMS"
+              if unfinished.exists() or not sums.is_file():
+                  print(f"Removing incomplete cached calls build: {calls_x64} (unfinished={unfinished.exists()}, sums={sums.is_file()})")
+                  shutil.rmtree(calls_x64)
+              else:
+                  print(f"Keeping completed cached calls build: {calls_x64}")
+          else:
+              print("No cached calls build directory present")
+          '@ | python -B -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Print cached calls logs (dump_cached_logs_only)
         if: ${{ inputs.dump_cached_logs_only }}
         shell: pwsh
