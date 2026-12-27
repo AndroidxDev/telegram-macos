@@ -268,19 +268,23 @@ jobs:
         working-directory: src
         run: |
           @'
-          import shutil, sys
+          import os, shutil, stat, sys
           from pathlib import Path
 
           sys.path.insert(0, str(Path("core-xprojects/calls").resolve()))
-          import stamp
+          import calls_windows as cw
+
+          def force_remove(func, path, _exc):
+              os.chmod(path, stat.S_IWRITE)
+              func(path)
 
           calls_x64 = Path("core-xprojects/calls/build/x64")
           if calls_x64.exists():
-              unfinished = calls_x64 / stamp.UNFINISHED
+              unfinished = calls_x64 / cw.stamp.UNFINISHED
               sums = calls_x64 / "SHA256SUMS"
               if unfinished.exists() or not sums.is_file():
                   print(f"Removing incomplete cached calls build: {calls_x64} (unfinished={unfinished.exists()}, sums={sums.is_file()})")
-                  shutil.rmtree(calls_x64)
+                  shutil.rmtree(calls_x64, onexc=force_remove)
               else:
                   print(f"Keeping completed cached calls build: {calls_x64}")
           else:
