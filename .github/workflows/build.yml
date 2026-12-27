@@ -33,7 +33,7 @@ jobs:
         run: |
           $paths = @(
             "C:\Android",
-            "C:\ProgramData\Chocolatey\lib",
+            "C:\ProgramData\Chocolatey\cache",
             "C:\hostedtoolcache\windows\CodeQL",
             "C:\ghcup",
             "C:\SeleniumWebDrivers"
@@ -50,6 +50,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: src
+
+      - name: Ensure Visual Studio Installer is on PATH
+        shell: pwsh
+        run: |
+          $vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          if (Test-Path "$vsInstaller\vswhere.exe") {
+            $vsInstaller | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
 
       - name: Setup MSVC developer environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -84,22 +92,41 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal --target x86_64-pc-windows-msvc
           rustup default 1.100.0-x86_64-pc-windows-msvc
 
-          # Append extra tool directories AFTER MSVC and Swift so Git's link.exe never shadows MSVC's link.exe.
-          $extra = @(
-            "C:\Program Files\NASM",
-            "C:\Program Files (x86)\Inno Setup 6",
-            "C:\Program Files\Git\usr\bin"
-          ) | Where-Object { Test-Path $_ }
-          $newPath = ($env:PATH.TrimEnd(';') + ";" + ($extra -join ";"))
+          # Insert Git\usr\bin AFTER MSVC/Swift/Python/Rust (so Git's link.exe never shadows MSVC's link.exe),
+          # but BEFORE Git\bin, Strawberry Perl, and System32 so Unix tools resolve from Git\usr\bin.
+          $parts = @($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch '(?i)^C:\\Program Files\\Git\\usr\\bin\\?$') })
+          $insertIdx = -1
+          for ($i = 0; $i -lt $parts.Count; $i++) {
+            if ($parts[$i] -match '(?i)(\\Git\\(bin|mingw64\\bin)|\\Strawberry\\perl\\bin|\\Windows\\System32)\\?$') {
+              $insertIdx = $i
+              break
+            }
+          }
+          $gitUsrBin = "C:\Program Files\Git\usr\bin"
+          if (Test-Path $gitUsrBin) {
+            if ($insertIdx -ge 0) {
+              $before = if ($insertIdx -gt 0) { @($parts[0..($insertIdx - 1)]) } else { @() }
+              $after = @($parts[$insertIdx..($parts.Count - 1)])
+              $parts = $before + @($gitUsrBin) + $after
+            } else {
+              $parts += $gitUsrBin
+            }
+          }
+          foreach ($dir in @("C:\Program Files\NASM", "C:\Program Files (x86)\Inno Setup 6")) {
+            if ((Test-Path $dir) -and ($parts -notcontains $dir)) {
+              $parts += $dir
+            }
+          }
+          $newPath = $parts -join ";"
           "PATH=$newPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Verify required tools on PATH
         shell: pwsh
         run: |
           $required = @(
-            "swift", "cargo", "cl", "nmake", "cmake",
+            "swift", "cargo", "cl", "link", "nmake", "cmake",
             "clang", "clang-cl", "lld-link", "llvm-ar", "llvm-lib", "llvm-nm", "llvm-ranlib", "llvm-readobj", "llvm-strip", "plutil",
-            "make", "meson", "nasm", "ninja", "sh", "perl"
+            "make", "meson", "nasm", "ninja", "sh", "bash", "perl", "awk", "sed", "tr", "diff", "patch", "cygpath"
           )
           if ("${{ inputs.make_setup }}" -eq "true") {
             $required += "ISCC"
@@ -116,12 +143,25 @@ jobs:
           if ($missing.Count -gt 0) {
             throw "Missing required tools on PATH: $($missing -join ', ')"
           }
+          $linkPath = (Get-Command link).Source
+          if ($linkPath -match '(?i)\\Git\\') {
+            throw "Git link.exe is shadowing MSVC link.exe: $linkPath"
+          }
+          $shPath = (Get-Command sh).Source
+          if ($shPath -notmatch '(?i)\\Git\\usr\\bin\\sh\.exe$') {
+            throw "sh.exe is not from Git\usr\bin: $shPath"
+          }
+          $perlPath = (Get-Command perl).Source
+          if ($perlPath -notmatch '(?i)\\Git\\usr\\bin\\perl\.exe$') {
+            throw "perl.exe is not from Git\usr\bin: $perlPath"
+          }
 
       - name: Checkout required submodules (HTTPS, no SSH key)
         shell: bash
         working-directory: src
         run: |
           set -euo pipefail
+          git config --global core.longpaths true
           git config --global http.version HTTP/1.1
           git config --global url."https://github.com/".insteadOf "git@github.com:"
 
@@ -144,12 +184,38 @@ jobs:
 
           # Pinned commit of telegram-ios is private; clone the public loom-macos-pin branch
           rm -rf submodules/telegram-ios
-          git clone --filter=blob:none --single-branch --branch loom-macos-pin \
+          git clone -c core.longpaths=true --filter=blob:none --single-branch --branch loom-macos-pin \
             https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
           git -C submodules/telegram-ios submodule update --init --depth 1 -- \
             third-party/mtproto-engine third-party/td/td
 
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-win-${{ hashFiles('src/**/Cargo.lock', 'src/**/Cargo.toml') }}
+          restore-keys: |
+            cargo-deps-win-
+
+      - name: Restore build cache
+        id: build-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            src/packages/**/target
+            src/third-party/**/target
+            src/packages/TelegramHost/.build
+            src/core-xprojects/calls/build
+          key: build-win-${{ inputs.configuration }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            build-win-${{ inputs.configuration }}-
+
       - name: Build and package Telegram for Windows
+        id: build
         shell: pwsh
         working-directory: src
         env:
@@ -170,6 +236,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Get-ChildItem ../out | Format-Table Name, Length
+
+      - name: Save Cargo cache
+        if: ${{ always() && !cancelled() && steps.build.outcome != 'skipped' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-win-${{ hashFiles('src/**/Cargo.lock', 'src/**/Cargo.toml') }}
+
+      - name: Save build cache
+        if: ${{ always() && !cancelled() && steps.build.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            src/packages/**/target
+            src/third-party/**/target
+            src/packages/TelegramHost/.build
+            src/core-xprojects/calls/build
+          key: build-win-${{ inputs.configuration }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
