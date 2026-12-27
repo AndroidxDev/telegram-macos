@@ -18,6 +18,15 @@ on:
         description: "Skip headless-hanging WebRTC probe tests (ninja check) in calls_windows.py"
         type: boolean
         default: true
+      swift_jobs:
+        description: "Parallel jobs for TelegramHost Swift build (lower uses less RAM; retries with 1 on failure)"
+        type: choice
+        options:
+          - "2"
+          - "1"
+          - "3"
+          - "4"
+        default: "2"
 
 permissions:
   contents: read
@@ -60,6 +69,38 @@ jobs:
             }
           }
           Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 1)}}
+
+      - name: Expand Windows pagefile for Swift release build
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host ("Before pagefile change: FreeRAM={0:N1}GB TotalVirtual={1:N1}GB FreeVirtual={2:N1}GB" -f ($os.FreePhysicalMemory/1MB), ($os.TotalVirtualMemorySize/1MB), ($os.FreeVirtualMemory/1MB))
+          Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue | Format-Table Name, AllocatedBaseSize, CurrentUsage, PeakUsage
+          try {
+            $cs = Get-CimInstance Win32_ComputerSystem
+            if ($cs.AutomaticManagedPagefile) {
+              Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = $false } -ErrorAction Stop
+            }
+            $cFree = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
+            $dFree = if (Get-PSDrive D -ErrorAction SilentlyContinue) { [math]::Round((Get-PSDrive D).Free / 1GB, 1) } else { 0 }
+            $targetDrive = if ($cFree -ge 35) { "C:" } elseif ($dFree -ge 35) { "D:" } else { $null }
+            if ($targetDrive) {
+              $pfPath = "$targetDrive\pagefile.sys"
+              $existing = Get-CimInstance Win32_PageFileSetting -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq $pfPath }
+              if ($existing) {
+                Set-CimInstance -InputObject $existing -Property @{ InitialSize = 16384; MaximumSize = 32768 } -ErrorAction Stop
+              } else {
+                New-CimInstance -ClassName Win32_PageFileSetting -Property @{ Name = $pfPath; InitialSize = 16384; MaximumSize = 32768 } -ErrorAction Stop | Out-Null
+              }
+              Write-Host "Configured pagefile $pfPath (16GB..32GB)"
+            } else {
+              Write-Host "Skipping pagefile expansion (not enough free space: C=${cFree}GB, D=${dFree}GB)"
+            }
+          } catch {
+            Write-Host "Warning: could not adjust pagefile: $_"
+          }
+          $osAfter = Get-CimInstance Win32_OperatingSystem
+          Write-Host ("After pagefile change:  FreeRAM={0:N1}GB TotalVirtual={1:N1}GB FreeVirtual={2:N1}GB" -f ($osAfter.FreePhysicalMemory/1MB), ($osAfter.TotalVirtualMemorySize/1MB), ($osAfter.FreeVirtualMemory/1MB))
 
       - name: Checkout telegram-macos
         uses: actions/checkout@v4
@@ -225,23 +266,37 @@ jobs:
           git -C submodules/telegram-ios submodule update --init --depth 1 -- \
             third-party/mtproto-engine third-party/td/td
 
-      - name: Skip hanging calls probe on CI
-        if: ${{ inputs.skip_calls_check }}
+      - name: Patch build scripts for CI (skip calls probe, allow TG_BUILD_JOBS)
         shell: pwsh
         working-directory: src
         run: |
           @'
           from pathlib import Path
-          import sys
+          import re, sys
 
-          path = Path("core-xprojects/calls/calls_windows.py")
-          text = path.read_text(encoding="utf-8")
-          target = '    run("ninja", "-C", folder, "check", env=environment | {"PATH": f"{output / \'lib\'};{environment[\'PATH\']}"})'
-          replacement = '    print("Skipping ninja check on headless Windows CI runner", flush=True)'
-          if target not in text:
-              sys.exit("Could not find ninja check line in calls_windows.py")
-          path.write_text(text.replace(target, replacement, 1), encoding="utf-8")
-          print("Patched calls_windows.py to skip ninja check")
+          if "${{ inputs.skip_calls_check }}" == "true":
+              path = Path("core-xprojects/calls/calls_windows.py")
+              text = path.read_text(encoding="utf-8")
+              target = '    run("ninja", "-C", folder, "check", env=environment | {"PATH": f"{output / \'lib\'};{environment[\'PATH\']}"})'
+              replacement = '    print("Skipping ninja check on headless Windows CI runner", flush=True)'
+              if target not in text:
+                  sys.exit("Could not find ninja check line in calls_windows.py")
+              path.write_text(text.replace(target, replacement, 1), encoding="utf-8")
+              print("Patched calls_windows.py to skip ninja check")
+
+          build_py = Path("packages/TelegramHost/build.py")
+          btext = build_py.read_text(encoding="utf-8")
+          m = re.search(r"^(def default_jobs\([^)]*\):\r?\n)([ \t]+)", btext, re.M)
+          if not m:
+              sys.exit("Could not find default_jobs() in packages/TelegramHost/build.py")
+          indent = m.group(2)
+          inject = (
+              f"{indent}import os as _os\n"
+              f"{indent}if _os.environ.get('TG_BUILD_JOBS'):\n"
+              f"{indent}    return int(_os.environ['TG_BUILD_JOBS'])\n"
+          )
+          build_py.write_text(btext[:m.end(1)] + inject + btext[m.end(1):], encoding="utf-8")
+          print("Patched default_jobs() in packages/TelegramHost/build.py")
           '@ | python -B -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -387,11 +442,30 @@ jobs:
           }
           $argsList += "../out/Telegram-windows-x86_64"
 
-          Write-Host "Running: python $($argsList -join ' ')"
+          $env:TG_BUILD_JOBS = "${{ inputs.swift_jobs }}"
+          Write-Host "Running (TG_BUILD_JOBS=$env:TG_BUILD_JOBS): python $($argsList -join ' ')"
           python @argsList
+          if ($LASTEXITCODE -ne 0 -and [int]"${{ inputs.swift_jobs }}" -gt 1) {
+            Write-Host "=== Build failed with TG_BUILD_JOBS=$env:TG_BUILD_JOBS; retrying in-place with TG_BUILD_JOBS=1 to finish remaining targets with lower RAM ==="
+            Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 1)}}
+            $env:TG_BUILD_JOBS = "1"
+            python @argsList
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Get-ChildItem ../out | Format-Table Name, Length
+
+      - name: Print crash and disk diagnostics on failure
+        if: ${{ failure() && steps.build.outcome == 'failure' }}
+        shell: pwsh
+        run: |
+          Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 1)}}
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host ("Memory: FreeRAM={0:N1}GB TotalVirtual={1:N1}GB FreeVirtual={2:N1}GB" -f ($os.FreePhysicalMemory/1MB), ($os.TotalVirtualMemorySize/1MB), ($os.FreeVirtualMemory/1MB))
+          Write-Host "=== Recent Application Crash Events ==="
+          Get-WinEvent -FilterHashtable @{LogName='Application'; Id=@(1000,1001); StartTime=(Get-Date).AddHours(-4)} -MaxEvents 10 -ErrorAction SilentlyContinue | Format-List TimeCreated, Id, Message
+          Write-Host "=== Recent System OOM Events ==="
+          Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Resource-Exhaustion-Detector'; StartTime=(Get-Date).AddHours(-4)} -MaxEvents 10 -ErrorAction SilentlyContinue | Format-List TimeCreated, Id, Message
 
       - name: Print calls logs on failure
         if: ${{ failure() && (steps.build-calls.outcome == 'failure' || steps.build.outcome == 'failure') }}
