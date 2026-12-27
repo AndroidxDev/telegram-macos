@@ -92,50 +92,17 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal --target x86_64-pc-windows-msvc
           rustup default 1.100.0-x86_64-pc-windows-msvc
 
-          # Deduplicate PATH and ensure:
-          # 1) C:\Program Files\Git\cmd comes first so calls_windows.py's git_tools() always resolves Git for Windows (not a Chocolatey/MinGit shim).
-          # 2) C:\Program Files\Git\usr\bin comes AFTER MSVC/Swift/Python/Rust (so Git's link.exe never shadows MSVC's link.exe),
-          #    but BEFORE Git\bin, Strawberry Perl, and System32.
-          $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-          $parts = [System.Collections.Generic.List[string]]::new()
-          foreach ($entry in ($env:PATH -split ';')) {
-            $trimmed = $entry.Trim().TrimEnd('\')
-            if (-not $trimmed) { continue }
-            if ($trimmed -match '(?i)^C:\\Program Files\\Git\\(cmd|usr\\bin)$') { continue }
-            if ($seen.Add($trimmed)) {
-              $parts.Add($trimmed)
+          # Prepend safe tool dirs via GITHUB_PATH (none of these contain link.exe/cl.exe/clang.exe).
+          # Git\usr\bin stays at the end of PATH so Git's link.exe never shadows MSVC's link.exe.
+          foreach ($dir in @(
+            "C:\Program Files\Git\cmd",
+            "C:\Program Files\NASM",
+            "C:\Program Files (x86)\Inno Setup 6"
+          )) {
+            if (Test-Path $dir) {
+              $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
             }
           }
-
-          $gitCmd = "C:\Program Files\Git\cmd"
-          if (Test-Path $gitCmd) {
-            $parts.Insert(0, $gitCmd)
-          }
-
-          $gitUsrBin = "C:\Program Files\Git\usr\bin"
-          if (Test-Path $gitUsrBin) {
-            $insertIdx = -1
-            for ($i = 0; $i -lt $parts.Count; $i++) {
-              if ($parts[$i] -match '(?i)(\\Git\\(bin|mingw64\\bin)|\\Strawberry\\perl\\bin|\\Windows\\System32)$') {
-                $insertIdx = $i
-                break
-              }
-            }
-            if ($insertIdx -ge 0) {
-              $parts.Insert($insertIdx, $gitUsrBin)
-            } else {
-              $parts.Add($gitUsrBin)
-            }
-          }
-
-          foreach ($dir in @("C:\Program Files\NASM", "C:\Program Files (x86)\Inno Setup 6")) {
-            if ((Test-Path $dir) -and $seen.Add($dir)) {
-              $parts.Add($dir)
-            }
-          }
-
-          $newPath = $parts -join ";"
-          "PATH=$newPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Verify required tools on PATH
         shell: pwsh
@@ -143,7 +110,7 @@ jobs:
           $required = @(
             "git", "swift", "cargo", "cl", "link", "nmake", "cmake",
             "clang", "clang-cl", "lld-link", "llvm-ar", "llvm-lib", "llvm-nm", "llvm-ranlib", "llvm-readobj", "llvm-strip", "plutil",
-            "make", "meson", "nasm", "ninja", "sh", "bash", "perl", "awk", "sed", "tr", "diff", "patch", "cygpath"
+            "make", "meson", "nasm", "ninja", "sh", "bash", "perl", "awk", "sed", "tr", "diff.exe", "patch", "cygpath"
           )
           if ("${{ inputs.make_setup }}" -eq "true") {
             $required += "ISCC"
@@ -165,8 +132,8 @@ jobs:
             throw "Git link.exe is shadowing MSVC link.exe: $linkPath"
           }
           $gitPath = (Get-Command git).Source
-          if ($gitPath -notmatch '(?i)\\Program Files\\Git\\cmd\\git\.exe$') {
-            throw "git.exe is not from Program Files\Git\cmd: $gitPath"
+          if ($gitPath -notmatch '(?i)\\Program Files\\Git\\(cmd|bin)\\git\.exe$') {
+            throw "git.exe is not from Program Files\Git: $gitPath"
           }
 
       - name: Checkout required submodules (HTTPS, no SSH key)
@@ -215,9 +182,16 @@ jobs:
 
           print("os.environ PATH len:", len(os.environ.get("PATH", "")))
           print("which(git) before vcvars:", shutil.which("git"))
+          git_usr_bin = Path(r"C:\Program Files\Git\usr\bin")
+          print("C:\\Program Files\\Git\\usr\\bin exists:", git_usr_bin.is_dir(),
+                "perl.exe:", (git_usr_bin / "perl.exe").is_file(),
+                "sh.exe:", (git_usr_bin / "sh.exe").is_file())
+
           studio = cw.visual_studio("x64")
-          print("studio PATH len:", len(studio.get("PATH", "")))
-          git_path = shutil.which("git", path=studio["PATH"])
+          studio_path = studio.get("PATH", "")
+          print("studio PATH len:", len(studio_path))
+          print("studio PATH entries with git:", [p for p in studio_path.split(";") if "git" in p.lower()])
+          git_path = shutil.which("git", path=studio_path)
           print("which(git) in studio PATH:", git_path)
           if git_path:
               resolved = Path(git_path).resolve()
@@ -226,7 +200,8 @@ jobs:
                   cand = p / "usr/bin"
                   if cand.is_dir():
                       print("candidate usr/bin:", cand, "perl:", (cand / "perl.exe").is_file(), "sh:", (cand / "sh.exe").is_file())
-          unix = cw.git_tools(studio["PATH"])
+
+          unix = cw.git_tools(studio_path)
           print("git_tools() ->", unix)
           if unix is None:
               sys.exit("PREFLIGHT FAILED: git_tools(studio['PATH']) returned None")
