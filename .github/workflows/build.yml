@@ -18,15 +18,19 @@ on:
         description: "Skip headless-hanging WebRTC probe tests (ninja check) in calls_windows.py"
         type: boolean
         default: true
+      disable_swift_cse:
+        description: "Disable Swift SIL CSE pass to work around Swift 6.4.4+Asserts SILFunction.h:1721 crash"
+        type: boolean
+        default: true
       swift_jobs:
-        description: "Parallel jobs for TelegramHost Swift build (lower uses less RAM; retries with 1 on failure)"
+        description: "Parallel jobs for TelegramHost Swift build (retries with 1 on failure)"
         type: choice
         options:
-          - "2"
-          - "1"
-          - "3"
           - "4"
-        default: "2"
+          - "2"
+          - "3"
+          - "1"
+        default: "4"
 
 permissions:
   contents: read
@@ -266,14 +270,50 @@ jobs:
           git -C submodules/telegram-ios submodule update --init --depth 1 -- \
             third-party/mtproto-engine third-party/td/td
 
-      - name: Patch build scripts for CI (skip calls probe, allow TG_BUILD_JOBS)
+      - name: Patch build scripts and Swift 6.4.4 crash workaround
         shell: pwsh
         working-directory: src
         run: |
           @'
           from pathlib import Path
-          import re, sys
+          import os, re, subprocess, sys
 
+          # 1. Normalize source mtimes to each git repo's HEAD commit time so incremental Swift caches
+          #    stay valid across future runs for the same commit.
+          repos = [
+              ".",
+              "packages/Loom",
+              "third-party/widget-sandbox",
+              "submodules/tlottie",
+              "submodules/tinyasr",
+              "submodules/tg_owt",
+              "submodules/tgcalls",
+              "submodules/libprisma",
+              "submodules/telegram-ios",
+              "submodules/telegram-ios/third-party/mtproto-engine",
+              "submodules/telegram-ios/third-party/td/td",
+          ]
+          root_ts = int(subprocess.check_output(["git", "log", "-1", "--format=%ct"], text=True).strip())
+          touched = 0
+          for repo in repos:
+              rpath = Path(repo)
+              if not rpath.exists():
+                  continue
+              ts = int(subprocess.check_output(["git", "-C", repo, "log", "-1", "--format=%ct"], text=True).strip())
+              files = subprocess.check_output(["git", "-C", repo, "ls-files", "-z"]).split(b"\0")
+              for rel in files:
+                  if not rel:
+                      continue
+                  fp = rpath / rel.decode("utf-8", errors="surrogateescape")
+                  if fp.is_file():
+                      try:
+                          os.utime(fp, (ts, ts))
+                          touched += 1
+                      except OSError:
+                          pass
+          print(f"Normalized mtime for {touched} tracked files")
+
+          # 2. Skip headless-hanging WebRTC probe tests in calls_windows.py
           if "${{ inputs.skip_calls_check }}" == "true":
               path = Path("core-xprojects/calls/calls_windows.py")
               text = path.read_text(encoding="utf-8")
@@ -282,8 +322,10 @@ jobs:
               if target not in text:
                   sys.exit("Could not find ninja check line in calls_windows.py")
               path.write_text(text.replace(target, replacement, 1), encoding="utf-8")
+              os.utime(path, (root_ts + 1, root_ts + 1))
               print("Patched calls_windows.py to skip ninja check")
 
+          # 3. Allow TG_BUILD_JOBS override and optional SIL CSE disable in packages/TelegramHost/build.py
           build_py = Path("packages/TelegramHost/build.py")
           btext = build_py.read_text(encoding="utf-8")
           m = re.search(r"^(def default_jobs\([^)]*\):\r?\n)([ \t]+)", btext, re.M)
@@ -295,12 +337,65 @@ jobs:
               f"{indent}if _os.environ.get('TG_BUILD_JOBS'):\n"
               f"{indent}    return int(_os.environ['TG_BUILD_JOBS'])\n"
           )
-          build_py.write_text(btext[:m.end(1)] + inject + btext[m.end(1):], encoding="utf-8")
-          print("Patched default_jobs() in packages/TelegramHost/build.py")
+          btext = btext[:m.end(1)] + inject + btext[m.end(1):]
+
+          build_call = 'build_app("swift", "build", *(["--build-tests"] if options.test else ["--product", "Telegram"]), *short, *flags, **folders)'
+          if build_call not in btext:
+              sys.exit("Could not find build_app(\"swift\", \"build\", ...) call in packages/TelegramHost/build.py")
+          cse_expr = '*(["-Xswiftc", "-Xllvm", "-Xswiftc", "-sil-disable-pass=CSE", "-Xswiftc", "-Xllvm", "-Xswiftc", "-sil-disable-pass=cse"] if __import__("os").environ.get("TG_SWIFT_DISABLE_CSE") == "1" else [])'
+          btext = btext.replace(
+              build_call,
+              f'build_app("swift", "build", *(["--build-tests"] if options.test else ["--product", "Telegram"]), *short, {cse_expr}, *flags, **folders)',
+              1,
+          )
+          build_py.write_text(btext, encoding="utf-8")
+          os.utime(build_py, (root_ts + 1, root_ts + 1))
+          print("Patched packages/TelegramHost/build.py (TG_BUILD_JOBS + TG_SWIFT_DISABLE_CSE)")
+
+          # 4. Work around Swift 6.4.4+Asserts crash in SILFunction.h:1721 (hasDynamicSelfMetadata)
+          #    when inlining ChatCompactMediaItem.cellParameters.getter into the init? closure during CSE.
+          chat_item = Path("packages/ChatUI/Sources/ChatUI/ChatCompactMediaItem.swift")
+          ctext = chat_item.read_text(encoding="utf-8")
+          pattern = re.compile(
+              r"(\{\s*\[weak self\]\s*timecode\s+in\r?\n)"
+              r"([ \t]+)guard let self,\s*!self\.cellParameters\.isEmpty else \{ return \}\r?\n"
+              r"[ \t]+self\.cellParameters\[0\]\.set_timeCodeInitializer\(timecode\)\r?\n"
+              r"[ \t]+self\.openMedia\(at:\s*0\)\r?\n"
+          )
+          if "_ciOpenMediaWithTimecode" not in ctext:
+              m_ci = pattern.search(ctext)
+              if not m_ci:
+                  sys.exit("Could not find target closure in ChatCompactMediaItem.swift")
+              cindent = m_ci.group(2)
+              replacement = (
+                  f"{m_ci.group(1)}"
+                  f"{cindent}self?._ciOpenMediaWithTimecode(timecode)\n"
+              )
+              helper = (
+                  "\n\nprivate extension ChatCompactMediaItem {\n"
+                  "    @inline(never)\n"
+                  "    func _ciOpenMediaWithTimecode(_ timecode: Double?) {\n"
+                  "        let params = self.cellParameters\n"
+                  "        guard !params.isEmpty else { return }\n"
+                  "        params[0].set_timeCodeInitializer(timecode)\n"
+                  "        self.openMedia(at: 0)\n"
+                  "    }\n"
+                  "}\n"
+              )
+              ctext = ctext[:m_ci.start()] + replacement + ctext[m_ci.end():]
+              lines = ctext.rstrip().splitlines()
+              if lines and lines[-1].strip() == "#endif":
+                  idx = ctext.rfind("#endif")
+                  ctext = ctext[:idx] + helper + "\n" + ctext[idx:]
+              else:
+                  ctext = ctext + helper
+              chat_item.write_text(ctext, encoding="utf-8")
+              os.utime(chat_item, (root_ts + 1, root_ts + 1))
+              print("Patched ChatCompactMediaItem.swift with @inline(never) _ciOpenMediaWithTimecode")
           '@ | python -B -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Preflight check calls_windows.py and compute calls cache key
+      - name: Preflight check calls_windows.py, Swift flags, and compute calls cache key
         id: preflight
         shell: pwsh
         working-directory: src
@@ -338,6 +433,22 @@ jobs:
                   print(res.stderr)
                   sys.exit("PREFLIGHT FAILED: clang-cl cannot compile MSVC STL headers")
               print("clang-cl STL check OK ->", clang_cl)
+
+              if "${{ inputs.disable_swift_cse }}" == "true":
+                  src_sw = Path(td) / "cse_check.swift"
+                  obj_sw = Path(td) / "cse_check.obj"
+                  src_sw.write_text("public func ping(_ x: Int) -> Int { x + 1 }\n", encoding="utf-8")
+                  swiftc = shutil.which("swiftc")
+                  res_sw = subprocess.run(
+                      [swiftc, "-O", "-parse-as-library", "-c", "-Xllvm", "-sil-disable-pass=CSE", "-Xllvm", "-sil-disable-pass=cse", str(src_sw), "-o", str(obj_sw)],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if res_sw.returncode != 0:
+                      print(res_sw.stdout)
+                      print(res_sw.stderr)
+                      sys.exit("PREFLIGHT FAILED: swiftc rejected -Xllvm -sil-disable-pass=CSE")
+                  print("swiftc -sil-disable-pass=CSE check OK ->", swiftc)
 
           built = cw.digests(tuple(cw.RECIPES), cw.own_files(cw.LINUX_ONLY), "x64")
           digest = hashlib.sha256(json.dumps(built, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
@@ -443,10 +554,11 @@ jobs:
           $argsList += "../out/Telegram-windows-x86_64"
 
           $env:TG_BUILD_JOBS = "${{ inputs.swift_jobs }}"
-          Write-Host "Running (TG_BUILD_JOBS=$env:TG_BUILD_JOBS): python $($argsList -join ' ')"
+          $env:TG_SWIFT_DISABLE_CSE = if ("${{ inputs.disable_swift_cse }}" -eq "true") { "1" } else { "0" }
+          Write-Host "Running (TG_BUILD_JOBS=$env:TG_BUILD_JOBS, TG_SWIFT_DISABLE_CSE=$env:TG_SWIFT_DISABLE_CSE): python $($argsList -join ' ')"
           python @argsList
           if ($LASTEXITCODE -ne 0 -and [int]"${{ inputs.swift_jobs }}" -gt 1) {
-            Write-Host "=== Build failed with TG_BUILD_JOBS=$env:TG_BUILD_JOBS; retrying in-place with TG_BUILD_JOBS=1 to finish remaining targets with lower RAM ==="
+            Write-Host "=== Build failed with TG_BUILD_JOBS=$env:TG_BUILD_JOBS; retrying in-place with TG_BUILD_JOBS=1 ==="
             Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 1)}}
             $env:TG_BUILD_JOBS = "1"
             python @argsList
