@@ -103,6 +103,25 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal --target x86_64-pc-windows-msvc
           rustup default 1.100.0-x86_64-pc-windows-msvc
 
+          # TDLib's CMakeLists.txt auto-detects ccache and wraps MSVC cl.exe/lib.exe/lld-link,
+          # causing missing .obj files (LNK1181). calls_windows.py strips CCACHE_DISABLE, so remove ccache.
+          Get-Command ccache -All -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host "Removing ccache: $($_.Source)"
+            Remove-Item -Force -ErrorAction SilentlyContinue $_.Source
+          }
+          foreach ($ccPath in @(
+            "C:\ProgramData\Chocolatey\bin\ccache.exe",
+            "C:\mingw64\bin\ccache.exe",
+            "C:\msys64\mingw64\bin\ccache.exe",
+            "C:\msys64\ucrt64\bin\ccache.exe",
+            "C:\Strawberry\c\bin\ccache.exe"
+          )) {
+            if (Test-Path $ccPath) {
+              Write-Host "Removing $ccPath"
+              Remove-Item -Force -ErrorAction SilentlyContinue $ccPath
+            }
+          }
+
           # Prepend safe tool dirs via GITHUB_PATH (none of these contain link.exe/cl.exe/clang.exe).
           # Git\usr\bin stays at the end of PATH so Git's link.exe never shadows MSVC's link.exe.
           foreach ($dir in @(
@@ -146,6 +165,10 @@ jobs:
           $gitPath = (Get-Command git).Source
           if ($gitPath -notmatch '(?i)\\Program Files\\Git\\(cmd|bin)\\git\.exe$') {
             throw "git.exe is not from Program Files\Git: $gitPath"
+          }
+          $ccache = Get-Command ccache -ErrorAction SilentlyContinue
+          if ($null -ne $ccache) {
+            throw "ccache is still on PATH and will break TDLib/tde2e MSVC build: $($ccache.Source)"
           }
 
       - name: Checkout required submodules (HTTPS, no SSH key)
@@ -203,6 +226,9 @@ jobs:
           out = Path("core-xprojects/calls/build").resolve() / "x64"
           env = cw.clean_environment(out, studio)
           env["PATH"] = cw.swift_first(env["PATH"])
+          ccache = shutil.which("ccache", path=env["PATH"])
+          if ccache:
+              sys.exit(f"PREFLIGHT FAILED: ccache is still on calls_windows PATH: {ccache}")
           cw.check(env["PATH"], "x64")
           print("zlib ->", cw.zlib(env["PATH"], "x64"))
           print("PREFLIGHT OK")
