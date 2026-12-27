@@ -130,6 +130,7 @@ jobs:
         working-directory: src
         run: |
           set -euo pipefail
+          git config --global core.longpaths true
           git config --global http.version HTTP/1.1
           git config --global url."https://github.com/".insteadOf "git@github.com:"
 
@@ -152,7 +153,7 @@ jobs:
 
           # Pinned commit of telegram-ios is private; clone the public loom-macos-pin branch
           rm -rf submodules/telegram-ios
-          git clone --filter=blob:none --single-branch --branch loom-macos-pin \
+          git clone -c core.longpaths=true --filter=blob:none --single-branch --branch loom-macos-pin \
             https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
           git -C submodules/telegram-ios submodule update --init --depth 1 -- \
             third-party/mtproto-engine third-party/td/td
