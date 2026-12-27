@@ -33,7 +33,7 @@ jobs:
         run: |
           $paths = @(
             "C:\Android",
-            "C:\ProgramData\Chocolatey\lib",
+            "C:\ProgramData\Chocolatey\cache",
             "C:\hostedtoolcache\windows\CodeQL",
             "C:\ghcup",
             "C:\SeleniumWebDrivers"
@@ -50,6 +50,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: src
+
+      - name: Ensure Visual Studio Installer is on PATH
+        shell: pwsh
+        run: |
+          $vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          if (Test-Path "$vsInstaller\vswhere.exe") {
+            $vsInstaller | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
 
       - name: Setup MSVC developer environment
         uses: ilammy/msvc-dev-cmd@v1
