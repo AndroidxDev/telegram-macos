@@ -110,6 +110,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: src
+          fetch-depth: 20
 
       - name: Ensure Visual Studio Installer is on PATH
         shell: pwsh
@@ -171,6 +172,18 @@ jobs:
             }
           }
 
+          # Git\bin\bash.exe prepends /usr/bin to PATH, which makes rustc inside helper scripts
+          # (e.g. core-xprojects/loom-media/build.sh) pick GNU coreutils link.exe instead of MSVC link.exe.
+          foreach ($gitLink in @(
+            "C:\Program Files\Git\usr\bin\link.exe",
+            "C:\Program Files\Git\bin\link.exe"
+          )) {
+            if (Test-Path $gitLink) {
+              Write-Host "Disabling shadowing GNU link.exe: $gitLink"
+              Move-Item -Force -Path $gitLink -Destination "$gitLink.disabled"
+            }
+          }
+
           # VS 18 (MSVC 14.52) STL yvals_core.h enforces Clang >= 22 (STL1000), while Swift 6.4.4 ships Clang 21.1.6.
           # Define _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH in Swift's clang yvals_core.h wrapper so both
           # calls_windows.py (which sanitizes env vars) and swiftc C++ interop pass the STL version check.
@@ -190,7 +203,7 @@ jobs:
           }
 
           # Prepend safe tool dirs via GITHUB_PATH (none of these contain link.exe/cl.exe/clang.exe).
-          # Git\usr\bin stays at the end of PATH so Git's link.exe never shadows MSVC's link.exe.
+          # Git\usr\bin stays at the end of PATH so Git's tools never shadow MSVC tools.
           foreach ($dir in @(
             "C:\Program Files\Git\cmd",
             "C:\Program Files\NASM",
@@ -227,6 +240,9 @@ jobs:
           $linkPath = (Get-Command link).Source
           if ($linkPath -match '(?i)\\Git\\') {
             throw "Git link.exe is shadowing MSVC link.exe: $linkPath"
+          }
+          if (Test-Path "C:\Program Files\Git\usr\bin\link.exe") {
+            throw "C:\Program Files\Git\usr\bin\link.exe still exists and will shadow MSVC link.exe inside bash.exe"
           }
           $gitPath = (Get-Command git).Source
           if ($gitPath -notmatch '(?i)\\Program Files\\Git\\(cmd|bin)\\git\.exe$') {
@@ -278,8 +294,18 @@ jobs:
           from pathlib import Path
           import os, re, subprocess, sys
 
-          # 1. Normalize source mtimes to each git repo's HEAD commit time so incremental Swift caches
-          #    stay valid across future runs for the same commit.
+          def repo_commit_ts(repo: str) -> int:
+              if repo == ".":
+                  out = subprocess.check_output(
+                      ["git", "-C", repo, "log", "-1", "--format=%ct", "--", ".", ":(exclude).github"],
+                      text=True,
+                  ).strip()
+                  if out:
+                      return int(out)
+              return int(subprocess.check_output(["git", "-C", repo, "log", "-1", "--format=%ct"], text=True).strip())
+
+          # 1. Normalize source mtimes to each git repo's last code commit time (ignoring .github/ edits)
+          #    so incremental Swift caches stay valid across workflow tweaks.
           repos = [
               ".",
               "packages/Loom",
@@ -293,13 +319,13 @@ jobs:
               "submodules/telegram-ios/third-party/mtproto-engine",
               "submodules/telegram-ios/third-party/td/td",
           ]
-          root_ts = int(subprocess.check_output(["git", "log", "-1", "--format=%ct"], text=True).strip())
+          root_ts = repo_commit_ts(".")
           touched = 0
           for repo in repos:
               rpath = Path(repo)
               if not rpath.exists():
                   continue
-              ts = int(subprocess.check_output(["git", "-C", repo, "log", "-1", "--format=%ct"], text=True).strip())
+              ts = root_ts if repo == "." else repo_commit_ts(repo)
               files = subprocess.check_output(["git", "-C", repo, "ls-files", "-z"]).split(b"\0")
               for rel in files:
                   if not rel:
@@ -311,7 +337,7 @@ jobs:
                           touched += 1
                       except OSError:
                           pass
-          print(f"Normalized mtime for {touched} tracked files")
+          print(f"Normalized mtime for {touched} tracked files (root_ts={root_ts})")
 
           # 2. Skip headless-hanging WebRTC probe tests in calls_windows.py
           if "${{ inputs.skip_calls_check }}" == "true":
@@ -395,7 +421,7 @@ jobs:
           '@ | python -B -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Preflight check calls_windows.py, Swift flags, and compute calls cache key
+      - name: Preflight check calls_windows.py, Swift flags, bash linker, and compute calls cache key
         id: preflight
         shell: pwsh
         working-directory: src
@@ -421,6 +447,13 @@ jobs:
               sys.exit(f"PREFLIGHT FAILED: ccache is still on calls_windows PATH: {ccache}")
           cw.check(env["PATH"], "x64")
           print("zlib ->", cw.zlib(env["PATH"], "x64"))
+
+          git_bash = r"C:\Program Files\Git\bin\bash.exe"
+          res_link = subprocess.run([git_bash, "-c", "command -v link"], capture_output=True, text=True)
+          resolved_link = res_link.stdout.strip()
+          print("Git bash `command -v link` ->", resolved_link)
+          if not resolved_link or "/usr/bin/link" in resolved_link.lower() or "/git/" in resolved_link.lower():
+              sys.exit(f"PREFLIGHT FAILED: Git bash resolves link to GNU link: {resolved_link}")
 
           with tempfile.TemporaryDirectory() as td:
               src_cc = Path(td) / "stl_check.cc"
@@ -553,8 +586,11 @@ jobs:
           }
           $argsList += "../out/Telegram-windows-x86_64"
 
+          $msvcLink = (Get-Command link).Source
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $msvcLink
           $env:TG_BUILD_JOBS = "${{ inputs.swift_jobs }}"
           $env:TG_SWIFT_DISABLE_CSE = if ("${{ inputs.disable_swift_cse }}" -eq "true") { "1" } else { "0" }
+          Write-Host "Using MSVC linker for Cargo: $msvcLink"
           Write-Host "Running (TG_BUILD_JOBS=$env:TG_BUILD_JOBS, TG_SWIFT_DISABLE_CSE=$env:TG_SWIFT_DISABLE_CSE): python $($argsList -join ' ')"
           python @argsList
           if ($LASTEXITCODE -ne 0 -and [int]"${{ inputs.swift_jobs }}" -gt 1) {
